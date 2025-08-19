@@ -1,195 +1,142 @@
-#include <bits/stdc++.h>
-#include <sys/types.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <errno.h>
-#include <string.h>
+#include "server_types.h"
+#include "commands.h"
 #include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sys/socket.h>
 #include <unistd.h>
-#include <thread>
+#include <cstring>
+#include <iostream>
+#include <vector>
+#include <string>
+#include <fstream>
 #include <mutex>
-#define MAX_LEN 200
-#define NUM_COLORS 6
+#include <queue>
+#include <algorithm>
 
-using namespace std;
+#define MAX_CLIENTS 50
+#define BUFFER_SIZE 1024
+#define SERVER_PORT 5000
 
-struct terminal
-{
-	int id;
-	string name;
-	int socket;
-	thread th;
-};
+std::vector<ClientInfo> clients;
+std::mutex clientsMutex;
 
-vector<terminal> clients;
-string def_col="\033[0m";
-string colors[]={"\033[31m", "\033[32m", "\033[33m", "\033[34m", "\033[35m","\033[36m"};
-int seed=0;
-mutex cout_mtx,clients_mtx;
+std::queue<std::string> logQueue;
+std::mutex logMutex;
+bool running = true;
 
-string color(int code);
-void set_name(int id, char name[]);
-void shared_print(string str, bool endLine);
-int broadcast_message(string message, int sender_id);
-int broadcast_message(int num, int sender_id);
-void end_connection(int id);
-void handle_client(int client_socket, int id);
-
-int main()
-{
-	int server_socket;
-	if((server_socket=socket(AF_INET,SOCK_STREAM,0))==-1)
-	{
-		perror("socket: ");
-		exit(-1);
-	}
-
-	struct sockaddr_in server;
-	server.sin_family=AF_INET;
-	server.sin_port=htons(10000);
-	server.sin_addr.s_addr=INADDR_ANY;
-	bzero(&server.sin_zero,0);
-
-	if((bind(server_socket,(struct sockaddr *)&server,sizeof(struct sockaddr_in)))==-1)
-	{
-		perror("bind error: ");
-		exit(-1);
-	}
-
-	if((listen(server_socket,8))==-1)
-	{
-		perror("listen error: ");
-		exit(-1);
-	}
-
-	struct sockaddr_in client;
-	int client_socket;
-	unsigned int len=sizeof(sockaddr_in);
-
-	cout<<colors[NUM_COLORS-1]<<"\n\t  ====== Welcome to the chat-room ======   "<<endl<<def_col;
-
-	while(1)
-	{
-		if((client_socket=accept(server_socket,(struct sockaddr *)&client,&len))==-1)
-		{
-			perror("accept error: ");
-			exit(-1);
-		}
-		seed++;
-		thread t(handle_client,client_socket,seed);
-		lock_guard<mutex> guard(clients_mtx);
-		clients.push_back({seed, string("Anonymous"),client_socket,(move(t))});
-	}
-
-	for(int i=0; i<clients.size(); i++)
-	{
-		if(clients[i].th.joinable())
-			clients[i].th.join();
-	}
-
-	close(server_socket);
-	return 0;
+void* loggingThread(void* arg) {
+    std::ofstream logFile("chat_log.txt", std::ios::app);
+    while (running) {
+        std::string msg;
+        {
+            std::lock_guard<std::mutex> lock(logMutex);
+            if (!logQueue.empty()) {
+                msg = logQueue.front();
+                logQueue.pop();
+            }
+        }
+        if (!msg.empty()) {
+            logFile << msg << "\n";
+            logFile.flush();
+        }
+        usleep(10000);
+    }
+    return nullptr;
 }
 
-string color(int code)
-{
-	return colors[code%NUM_COLORS];
+void broadcastMessage(const std::string& msg, int excludeFd = -1) {
+    std::lock_guard<std::mutex> lock(clientsMutex);
+    for (auto& client : clients) {
+        if (client.sockfd != excludeFd) {
+            send(client.sockfd, msg.c_str(), msg.size(), 0);
+        }
+    }
 }
 
-// Set name of client
-void set_name(int id, char name[])
-{
-	for(int i=0; i<clients.size(); i++)
-	{
-			if(clients[i].id==id)	
-			{
-				clients[i].name=string(name);
-			}
-	}	
+void* clientHandler(void* arg) {
+    int clientSock = *(int*)arg;
+    char buffer[BUFFER_SIZE];
+    std::string name = "User" + std::to_string(clientSock);
+
+    {
+        std::lock_guard<std::mutex> lock(clientsMutex);
+        clients.push_back({clientSock, name});
+    }
+
+    broadcastMessage(name + " has joined\n", clientSock);
+
+    while (true) {
+        memset(buffer, 0, BUFFER_SIZE);
+        int bytesRead = recv(clientSock, buffer, BUFFER_SIZE - 1, 0);
+        if (bytesRead <= 0) break;
+
+        std::string msg(buffer);
+        std::vector<std::string> userNames;
+        {
+            std::lock_guard<std::mutex> lock(clientsMutex);
+            for (auto& c : clients) userNames.push_back(c.name);
+        }
+
+        std::string cmdResponse;
+        if (handleCommand(msg, clientSock, userNames, cmdResponse)) {
+            send(clientSock, cmdResponse.c_str(), cmdResponse.size(), 0);
+        } else {
+            std::string fullMsg = name + ": " + msg;
+            {
+                std::lock_guard<std::mutex> lock(logMutex);
+                logQueue.push(fullMsg);
+            }
+            broadcastMessage(fullMsg, clientSock);
+        }
+
+        if (msg == "/quit") break;
+    }
+
+    close(clientSock);
+    {
+        std::lock_guard<std::mutex> lock(clientsMutex);
+        clients.erase(std::remove_if(clients.begin(), clients.end(),
+                                     [clientSock](const ClientInfo& c) { return c.sockfd == clientSock; }),
+                      clients.end());
+    }
+    broadcastMessage(name + " has left\n");
+    return nullptr;
 }
 
-// For synchronisation of cout statements
-void shared_print(string str, bool endLine=true)
-{	
-	lock_guard<mutex> guard(cout_mtx);
-	cout<<str;
-	if(endLine)
-			cout<<endl;
-}
+int main() {
+    int serverSock = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in serverAddr{};
+    serverAddr.sin_family = AF_INET;
+    serverAddr.sin_port = htons(SERVER_PORT);
+    serverAddr.sin_addr.s_addr = INADDR_ANY;
 
-// Broadcast message to all clients except the sender
-int broadcast_message(string message, int sender_id)
-{
-	char temp[MAX_LEN];
-	strcpy(temp,message.c_str());
-	for(int i=0; i<clients.size(); i++)
-	{
-		if(clients[i].id!=sender_id)
-		{
-			send(clients[i].socket,temp,sizeof(temp),0);
-		}
-	}		
-}
+    bind(serverSock, (struct sockaddr*)&serverAddr, sizeof(serverAddr));
+    listen(serverSock, MAX_CLIENTS);
 
-// Broadcast a number to all clients except the sender
-int broadcast_message(int num, int sender_id)
-{
-	for(int i=0; i<clients.size(); i++)
-	{
-		if(clients[i].id!=sender_id)
-		{
-			send(clients[i].socket,&num,sizeof(num),0);
-		}
-	}		
-}
+    pthread_t logThread;
+    pthread_create(&logThread, nullptr, loggingThread, nullptr);
 
-void end_connection(int id)
-{
-	for(int i=0; i<clients.size(); i++)
-	{
-		if(clients[i].id==id)	
-		{
-			lock_guard<mutex> guard(clients_mtx);
-			clients[i].th.detach();
-			clients.erase(clients.begin()+i);
-			close(clients[i].socket);
-			break;
-		}
-	}				
-}
+    std::cout << "Server started on port " << SERVER_PORT << "\n";
 
-void handle_client(int client_socket, int id)
-{
-	char name[MAX_LEN],str[MAX_LEN];
-	recv(client_socket,name,sizeof(name),0);
-	set_name(id,name);	
+    struct pollfd fds[MAX_CLIENTS];
+    fds[0].fd = serverSock;
+    fds[0].events = POLLIN;
+    int nfds = 1;
 
-	// Display welcome message
-	string welcome_message=string(name)+string(" has joined");
-	broadcast_message("#NULL",id);	
-	broadcast_message(id,id);								
-	broadcast_message(welcome_message,id);	
-	shared_print(color(id)+welcome_message+def_col);
-	
-	while(1)
-	{
-		int bytes_received=recv(client_socket,str,sizeof(str),0);
-		if(bytes_received<=0)
-			return;
-		if(strcmp(str,"#exit")==0)
-		{
-			// Display leaving message
-			string message=string(name)+string(" has left");		
-			broadcast_message("#NULL",id);			
-			broadcast_message(id,id);						
-			broadcast_message(message,id);
-			shared_print(color(id)+message+def_col);
-			end_connection(id);							
-			return;
-		}
-		broadcast_message(string(name),id);					
-		broadcast_message(id,id);		
-		broadcast_message(string(str),id);
-		shared_print(color(id)+name+" : "+def_col+str);		
-	}	
+    while (true) {
+        poll(fds, nfds, -1);
+        if (fds[0].revents & POLLIN) {
+            int clientSock = accept(serverSock, nullptr, nullptr);
+            pthread_t t;
+            pthread_create(&t, nullptr, clientHandler, &clientSock);
+            pthread_detach(t);
+        }
+    }
+
+    running = false;
+    pthread_join(logThread, nullptr);
+    close(serverSock);
+    return 0;
 }
